@@ -1,6 +1,10 @@
 <img width="1440" height="720" alt="ytlayout_header" src="https://github.com/user-attachments/assets/420b7fb5-714a-4963-b477-4921b5117bb4" />
 This userscript sets the YouTube desktop layout to a 6-column grid, hides Shorts, and adjusts text spacing.
 
+<img width="1280" height="720" alt="1" src="https://github.com/user-attachments/assets/23620adc-8e5c-4fa4-83bd-6ca18fd47f66" />
+<img width="1280" height="720" alt="2" src="https://github.com/user-attachments/assets/3ec86517-5f2d-434e-a18b-a00c58c60dcf" />
+
+
 ## Features
 
 - Sets a 6-column video grid on Home, Subscriptions, and Channel pages.
