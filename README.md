@@ -22,10 +22,9 @@ This userscript sets the YouTube desktop layout to a 6-column grid, hides Shorts
 
 ## Installation
 
-1. Install Tampermonkey in your browser.
-2. Open the [Direct Install Link](https://raw.githubusercontent.com/Dashetty/YouTube-Layout-Fix--Optimized-for-Multi-Column-Grid-No-Shorts/refs/heads/main/YT%20OLD%20Layout%20Optimizedd.js).
-3. Click **Install** in the Tampermonkey tab.
-4. Reload YouTube.
+1. Make sure you have a userscript manager installed (like [Tampermonkey](https://www.tampermonkey.net/) or [Violentmonkey](https://violentmonkey.github.io/)).
+2. Install the script from [Greasy Fork](https://greasyfork.org/en/scripts/604093-youtube-layout-fix-optimized-for-multi-column-grid-no-shorts).
+3. Refresh YouTube and enjoy!
 
 ## Configuration
 
