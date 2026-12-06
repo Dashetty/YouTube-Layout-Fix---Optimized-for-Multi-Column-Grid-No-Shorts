@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YouTube Layout Fix - Optimized for Multi-Column Grid + No Shorts
 // @namespace    http://tampermonkey.net/
-// @version      6.0.0
+// @version      6.0.1
 // @description  Forces a multi-column grid, hides ads/Shorts/unwanted shelves, fixes channel/search/watch layout bugs, and adjusts text spacing.
 // @author       Hardeep Shetty
 // @match        https://www.youtube.com/*
@@ -42,6 +42,10 @@
  *     global boolean, so re-rendered chip bars are handled correctly.
  * 11. Search ad sections are remembered per node but re-validated on removal, and
  *     every step is individually try/catch'ed so one failure cannot cascade.
+ *
+ * 6.0.1 - reverted the extra ad-renderer selectors added in 6.0.0. Hiding ad
+ *         slots that YouTube is still measuring risks a layout/retry loop, and
+ *         it was never part of the original behaviour. Exactly 5.34's set now.
  * -----------------------------------------------------------------------------
  */
 
@@ -51,7 +55,7 @@
   const VERSION =
     typeof GM_info !== "undefined" && GM_info && GM_info.script
       ? GM_info.script.version
-      : "6.0.0";
+      : "6.0.1";
 
   // ===========================================================================
   // 1. PREFS
@@ -270,16 +274,6 @@
 
         /* Hide Unwanted Grid Items, Shelves & Ads */
         #masthead-ad,
-        #player-ads,
-        ytd-ad-slot-renderer,
-        ytd-display-ad-renderer,
-        ytd-promoted-video-renderer,
-        ytd-promoted-sparkles-web-renderer,
-        ytd-promoted-sparkles-text-search-renderer,
-        ytd-in-feed-ad-layout-renderer,
-        ytd-compact-promoted-video-renderer,
-        ytd-banner-promo-renderer,
-        ytd-statement-banner-renderer,
         ytd-rich-item-renderer:has(ytd-ad-slot-renderer),
         ytd-rich-section-renderer {
             display: none !important;
