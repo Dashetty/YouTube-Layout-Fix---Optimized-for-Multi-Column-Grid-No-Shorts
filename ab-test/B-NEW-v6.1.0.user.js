@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         YT Layout Fix [B = NEW v6.0.0]
 // @namespace    http://tampermonkey.net/
-// @version      6.0.1
+// @version      6.1.0
 // @description  Forces a multi-column grid, hides ads/Shorts/unwanted shelves, fixes channel/search/watch layout bugs, and adjusts text spacing.
 // @author       Hardeep Shetty
 // @match        https://www.youtube.com/*
@@ -44,6 +44,18 @@
  * 6.0.1 - reverted the extra ad-renderer selectors added in 6.0.0. Hiding ad
  *         slots that YouTube is still measuring risks a layout/retry loop, and
  *         it was never part of the original behaviour. Exactly 5.34's set now.
+ *
+ * 6.1.0 - CSS pass against good-css.com. No visual change in LTR:
+ *         - overflow-x: clip on ytd-app. `hidden` made it a scroll container in
+ *           both axes, which breaks position: sticky inside it.
+ *         - logical properties (inline/block) replace every left/right, so the
+ *           grid mirrors correctly in RTL. YouTube ships Arabic/Hebrew/Urdu.
+ *         - aspect-ratio: 16/9 replaces the JS-computed shelf thumbnail height.
+ *         - overflow-wrap: break-word on titles, so an unbroken string cannot
+ *           widen a card past its grid cell.
+ *         - min-inline-size: 0 on the search text column, so it can shrink.
+ *         - Kept `overflow: hidden` (not clip) on the clamped/ellipsis rows:
+ *           clip only draws the ellipsis in Chrome 150+/Safari 27.
  * -----------------------------------------------------------------------------
  */
 
@@ -53,7 +65,7 @@
   const VERSION =
     typeof GM_info !== "undefined" && GM_info && GM_info.script
       ? GM_info.script.version
-      : "6.0.1";
+      : "6.1.0";
 
   // ===========================================================================
   // 1. PREFS
@@ -194,7 +206,6 @@
 
   // --- Technical Values ---
   const minimalPxReduction = "0.01px";
-  const channelShelfItemHeight = Math.round((channelShelfItemWidth / 16) * 9);
 
   // ===========================================================================
   // 3. STYLESHEET
@@ -251,12 +262,18 @@
         }
 
         /* UI Annoyance Fixes */
+        /* clip, not hidden: overflow-x: hidden makes ytd-app a scroll container
+           in both axes, which breaks position: sticky inside it and swallows
+           scroll chaining. clip cuts the same overflow and makes no scroll
+           container. hidden stays first as the fallback. */
         ytd-app {
             overflow-x: hidden !important;
+            overflow-x: clip !important;
         }
         html.fullscreen,
         html.fullscreen body {
             overflow-x: hidden !important;
+            overflow-x: clip !important;
         }
         .ytp-fullscreen-button::after,
         #contentContainer::after,
@@ -279,15 +296,13 @@
 
         /* Grid Container */
         #contents.ytd-rich-grid-renderer {
-            padding-left: ${gridEdgePadding} !important;
-            padding-right: ${gridEdgePadding} !important;
+            padding-inline: ${gridEdgePadding} !important;
             box-sizing: border-box !important;
             width: 100% !important;
         }
         ytd-browse[page-subtype="channels"] #contents.ytd-rich-grid-renderer,
         ytd-browse[page-subtype="channels"] ytd-item-section-renderer #contents > ytd-rich-grid-renderer {
-            padding-left: ${gridEdgePadding} !important;
-            padding-right: ${gridEdgePadding} !important;
+            padding-inline: ${gridEdgePadding} !important;
             box-sizing: border-box !important;
             width: 100% !important;
         }
@@ -333,8 +348,7 @@
 
         /* Unified Grid Item Layout (ALL feeds) */
         #contents.ytd-rich-grid-renderer > ytd-rich-item-renderer {
-            margin-left: ${gridItemHorizontalMargin} !important;
-            margin-right: ${gridItemHorizontalMargin} !important;
+            margin-inline: ${gridItemHorizontalMargin} !important;
             margin-bottom: ${gridItemBottomMargin} !important;
             max-width: calc(100% / var(--gm-cols) - ${gridItemHorizontalMargin} * 2 - ${minimalPxReduction}) !important;
         }
@@ -379,6 +393,22 @@
             margin-top: 2px !important;
         }
 
+        /* A long unbroken string (a URL, a slug, a CJK compound) must not widen a
+           card past its grid cell. break-word and never anywhere: anywhere also
+           lowers the element's min-content width, which lets a sized box
+           collapse. Ignored on the single-line ellipsis rows, so it is safe
+           to apply broadly here. */
+        ytd-rich-item-renderer :is(.ytLockupMetadataViewModelTitle,
+            .yt-lockup-metadata-view-model-wiz__title,
+            #video-title),
+        ytd-search :is(.ytLockupMetadataViewModelTitle,
+            a#video-title.ytd-video-renderer,
+            #channel-title yt-formatted-string),
+        ytd-compact-video-renderer #video-title,
+        ytd-browse[page-subtype="channels"] ytd-grid-video-renderer #video-title {
+            overflow-wrap: break-word !important;
+        }
+
         /* Rule Set 1A: Legacy renderer (home / subs / channels) */
         :is(ytd-browse[page-subtype="home"],
             ytd-browse[page-subtype="subscriptions"],
@@ -417,7 +447,7 @@
             overflow: hidden !important;
             text-overflow: ellipsis !important;
             flex-grow: 1 !important;
-            min-width: 0 !important;
+            min-inline-size: 0 !important;
             margin: 0 !important;
             padding: 0 !important;
             vertical-align: baseline !important;
@@ -446,7 +476,7 @@
             ytd-browse[page-subtype="subscriptions"],
             ytd-browse[page-subtype="channels"])
             ytd-rich-item-renderer #metadata-line > span:first-of-type {
-            margin-right: 0.5em !important;
+            margin-inline-end: 0.5em !important;
         }
         :is(ytd-browse[page-subtype="home"],
             ytd-browse[page-subtype="subscriptions"],
@@ -537,17 +567,22 @@
             margin-bottom: ${gridBylineMarginBottom} !important;
         }
         ytd-shelf-renderer:not(:has(ytd-thumbnail[size="large"])) yt-horizontal-list-renderer ytd-grid-video-renderer {
-            margin: 0 ${gridItemHorizontalMargin} !important;
+            margin-block: 0 !important;
+            margin-inline: ${gridItemHorizontalMargin} !important;
         }
         ytd-shelf-renderer ytd-grid-video-renderer:has(ytd-thumbnail[size="large"]),
         yt-horizontal-list-renderer[grid-video-width="354"] yt-lockup-view-model {
             width: ${channelShelfItemWidth}px !important;
-            margin: 0 ${gridItemHorizontalMargin} !important;
+            margin-block: 0 !important;
+            margin-inline: ${gridItemHorizontalMargin} !important;
         }
+        /* The box keeps 16:9 at any card width, so there is no height constant
+           to keep in sync in JS. */
         ytd-shelf-renderer ytd-grid-video-renderer:has(ytd-thumbnail[size="large"]) ytd-thumbnail,
         yt-horizontal-list-renderer[grid-video-width="354"] .ytLockupViewModelContentImage {
             width: 100% !important;
-            height: ${channelShelfItemHeight}px !important;
+            height: auto !important;
+            aspect-ratio: 16 / 9 !important;
         }
 
         /* === SEARCH RESULTS PAGE (/results) === */
@@ -578,8 +613,11 @@
             width: 100% !important;
         }
         ytd-search ytd-video-renderer[is-search] #dismissible .text-wrapper {
-            margin-left: 12px !important;
+            margin-inline-start: 12px !important;
             flex-grow: 1 !important;
+            /* Without this the default min-width: auto keeps the column at its
+               longest line and the title/snippet overflow the row. */
+            min-inline-size: 0 !important;
             display: flex !important;
             flex-direction: column !important;
         }
@@ -643,7 +681,7 @@
             max-width: ${searchThumbnailWidth} !important;
             flex-basis: ${searchThumbnailWidth} !important;
             flex-shrink: 0 !important;
-            margin-right: 12px !important;
+            margin-inline-end: 12px !important;
         }
         ytd-search ytd-item-section-renderer yt-lockup-view-model .yt-lockup-view-model__metadata,
         ytd-search ytd-item-section-renderer yt-lockup-view-model .ytLockupViewModelMetadata {
@@ -659,14 +697,14 @@
         ytd-search ytd-item-section-renderer yt-lockup-view-model .yt-lockup-metadata-view-model__text-container,
         ytd-search ytd-item-section-renderer .ytLockupMetadataViewModelTextContainer {
             width: 100% !important;
-            padding-right: 44px !important;
+            padding-inline-end: 44px !important;
             box-sizing: border-box !important;
         }
         ytd-search ytd-item-section-renderer yt-lockup-view-model .yt-lockup-metadata-view-model__menu-button,
         ytd-search ytd-item-section-renderer .ytLockupMetadataViewModelMenuButton {
             position: absolute !important;
-            top: -11px !important;
-            right: 0px !important;
+            inset-block-start: -11px !important;
+            inset-inline-end: 0px !important;
             width: 40px !important;
             height: 40px !important;
             z-index: 5 !important;
@@ -726,7 +764,7 @@
         ytd-search ytd-item-section-renderer ytd-channel-renderer #avatar-section {
             max-width: ${searchChannelAvatarMaxWidth} !important;
             min-width: 240px !important;
-            margin-right: 16px !important;
+            margin-inline-end: 16px !important;
             flex-shrink: 0 !important;
         }
         ytd-search ytd-item-section-renderer ytd-channel-renderer[use-bigger-thumbs][bigger-thumb-style=BIG] #avatar-section,
@@ -735,7 +773,7 @@
         }
         ytd-search ytd-item-section-renderer ytd-channel-renderer #info-section {
             flex-grow: 1 !important;
-            min-width: 0;
+            min-inline-size: 0;
             display: flex !important;
             flex-direction: row !important;
             align-items: flex-start !important;
@@ -743,15 +781,15 @@
         ytd-search ytd-item-section-renderer ytd-channel-renderer #info-section a#main-link {
             max-width: ${searchChannelTextMaxWidth} !important;
             flex-grow: 1;
-            min-width: 0;
+            min-inline-size: 0;
             display: block;
         }
         ytd-search ytd-item-section-renderer ytd-channel-renderer #buttons {
             display: flex !important;
             align-items: center !important;
             flex-shrink: 0 !important;
-            margin-left: 16px !important;
-            padding-right: 72px !important;
+            margin-inline-start: 16px !important;
+            padding-inline-end: 72px !important;
             box-sizing: border-box !important;
         }
         ytd-search ytd-item-section-renderer ytd-channel-renderer #channel-title yt-formatted-string {
