@@ -57,6 +57,34 @@ hidden.
 `ab-test/` holds the two measurement snippets, the results, and the one-liner to
 fetch the previous build for a comparison run.
 
+## Releasing
+
+Greasy Fork is the distribution channel: it serves the `@updateURL` that every
+installed copy polls, so a release is only "out" once Greasy Fork has it. It
+does **not** read this repository by itself. A push reaches it only through the
+sync webhook, which is one-time setup:
+
+1. Sign in on Greasy Fork and open <https://greasyfork.org/en/users/webhook-info>.
+   The page prints your personal **Payload URL** and **Secret**, and lets you
+   point an existing script at a sync URL.
+2. Sync URL — the raw file, three hyphens, spaces percent-encoded:
+   ```
+   https://raw.githubusercontent.com/Dashetty/YouTube-Layout-Fix---Optimized-for-Multi-Column-Grid-No-Shorts/refs/heads/main/YT%20OLD%20Layout%20Optimizedd.js
+   ```
+3. On GitHub: **Settings → Webhooks → Add webhook**. Content type
+   `application/json`, the secret from step 1, and event **Just the push event**.
+
+After that, any push that modifies the script file updates Greasy Fork on its
+own. Two things it will not forgive:
+
+- **Bump `@version` with every content change.** Greasy Fork needs a version
+  higher than the one already published.
+- **The repo name has three hyphens** (`Fix---Optimized`). The old 5.33 header
+  carried a two-hyphen raw URL, which 404s.
+
+A one-off, without the webhook: paste the file at
+<https://greasyfork.org/en/scripts/604093/versions/new>.
+
 ## License
 
 MIT License — Hardeep Shetty
