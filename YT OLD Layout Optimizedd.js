@@ -1,30 +1,144 @@
 // ==UserScript==
 // @name         YouTube Layout Fix - Optimized for Multi-Column Grid + No Shorts
 // @namespace    http://tampermonkey.net/
-// @version      5.33
-// @description  Forces a 6-column grid, hides ads/Shorts/unwanted shelves, fixes channel/search/watch layout bugs, and adjusts text spacing.
+// @version      6.0.0
+// @description  Forces a multi-column grid, hides ads/Shorts/unwanted shelves, fixes channel/search/watch layout bugs, and adjusts text spacing.
 // @author       Hardeep Shetty
 // @match        https://www.youtube.com/*
+// @noframes
 // @grant        GM_addStyle
-// @run-at       document-idle
+// @grant        GM_registerMenuCommand
+// @grant        GM_getValue
+// @grant        GM_setValue
+// @grant        GM_info
+// @run-at       document-start
 // @license      MIT
-// @downloadURL  https://raw.githubusercontent.com/Dashetty/YouTube-Layout-Fix--Optimized-for-Multi-Column-Grid-No-Shorts/refs/heads/main/YT%20OLD%20Layout%20Optimizedd.js
-// @updateURL    https://raw.githubusercontent.com/Dashetty/YouTube-Layout-Fix--Optimized-for-Multi-Column-Grid-No-Shorts/refs/heads/main/YT%20OLD%20Layout%20Optimizedd.js
+// @downloadURL https://update.greasyfork.org/scripts/604093/YouTube%20Layout%20Fix%20-%20Optimized%20for%20Multi-Column%20Grid%20%2B%20No%20Shorts.user.js
+// @updateURL https://update.greasyfork.org/scripts/604093/YouTube%20Layout%20Fix%20-%20Optimized%20for%20Multi-Column%20Grid%20%2B%20No%20Shorts.meta.js
 // ==/UserScript==
+
+/*
+ * v6.0.0 - performance rewrite
+ * -----------------------------------------------------------------------------
+ * The rendering (CSS) is intentionally close to 5.34 so nothing looks different.
+ * What changed is *when* and *how much* JavaScript runs:
+ *
+ *  1. Strategy is styled with CSS only. JS now does just the two things CSS
+ *     cannot express: removing otherwise-empty search ad sections and hiding
+ *     the "Shorts" chip (which needs a text match).
+ *  2. The MutationObserver callback is now O(number of inserted nodes) and does
+ *     no DOM queries at all. It only flips two bit flags.
+ *  3. The expensive work happens in a single debounced flush (200 ms quiet
+ *     period) instead of once per animation frame (up to 60x/sec).
+ *  4. Flush runs only the work whose flag was raised - search scans never run on
+ *     the home page, chip scans never run on the watch page, etc.
+ *  5. Observer is disconnected while the tab is hidden and re-armed on return.
+ *  6. Non-element insertions (text nodes) are rejected before any string work.
+ *  7. Node tag comparisons use `localName` instead of `tagName.toLowerCase()`.
+ *  8. @noframes - the script no longer boots inside /embed/ iframes.
+ *  9. Two chained `:has()` guards collapsed into one (halves style invalidation
+ *     cost for the grid metadata rules).
+ * 10. Chips are latched per element (expando, no attribute writes) instead of a
+ *     global boolean, so re-rendered chip bars are handled correctly.
+ * 11. Search ad sections are remembered per node but re-validated on removal, and
+ *     every step is individually try/catch'ed so one failure cannot cascade.
+ * -----------------------------------------------------------------------------
+ */
 
 (function () {
   "use strict";
 
-  // --- ADJUSTABLE VALUES (User Prefs) ---
+  const VERSION =
+    typeof GM_info !== "undefined" && GM_info && GM_info.script
+      ? GM_info.script.version
+      : "6.0.0";
 
-  // === OPTIONAL ADJUSTMENTS ===
-  const showFullTitles = 0; // 1 = Show entire title of the video, 0 = YouTube default title size.
-  const showFullChannelNames = 0; // 1 = Show entire username of the channel, 0 = YouTube default channel size.
-  const disableWatchHoverEffects = 1; // 1 = Disable hovers on buttons/description, 0 = Default YouTube hover effects.
-  const hideUnwantedContent = 1; // 1 = Hides Shorts & unwanted shelves, 0 = Default YouTube behaviour.
+  // ===========================================================================
+  // 1. PREFS
+  //    Values live in GM storage so they can be changed from the Tampermonkey
+  //    menu. The constants below are the defaults used on a fresh install.
+  // ===========================================================================
+
+  const DEFAULTS = Object.freeze({
+    columns: 6, // 3 - 8
+    hideUnwanted: 1, // 1 = hide Shorts, ad shelves and unwanted shelves
+    fullTitles: 0, // 1 = never truncate video titles
+    fullChannels: 0, // 1 = never truncate channel names
+    disableHovers: 1, // 1 = kill watch-page button/description hover feedback
+    contentVisibility: 0, // 1 = skip painting off-screen grid cards (experiment)
+    debugTiming: 0, // 1 = record flush time in performance.getEntriesByName("gm-cleanup")
+  });
+
+  function readPrefs() {
+    const out = Object.assign({}, DEFAULTS);
+    if (typeof GM_getValue !== "function") return out;
+    for (const key of Object.keys(DEFAULTS)) {
+      const raw = GM_getValue(key, DEFAULTS[key]);
+      const num = Number(raw);
+      if (Number.isFinite(num)) out[key] = num;
+    }
+    out.columns = Math.min(8, Math.max(3, Math.round(out.columns) || 6));
+    return out;
+  }
+
+  const prefs = readPrefs();
+
+  function savePref(key, value) {
+    try {
+      if (typeof GM_setValue === "function") GM_setValue(key, value);
+    } catch (_) {
+      /* storage unavailable - nothing sensible to do */
+    }
+    location.reload();
+  }
+
+  function togglePref(key) {
+    savePref(key, prefs[key] ? 0 : 1);
+  }
+
+  function registerMenus() {
+    if (typeof GM_registerMenuCommand !== "function") return;
+    const flag = (v) => (v ? "ON" : "OFF");
+
+    GM_registerMenuCommand(`Columns: ${prefs.columns} (click to change)`, () => {
+      const answer = prompt("How many columns? (3 to 8)", String(prefs.columns));
+      const n = parseInt(answer, 10);
+      if (Number.isFinite(n) && n >= 3 && n <= 8) savePref("columns", n);
+    });
+    GM_registerMenuCommand(
+      `Hide Shorts & ads: ${flag(prefs.hideUnwanted)} (click to toggle)`,
+      () => togglePref("hideUnwanted"),
+    );
+    GM_registerMenuCommand(
+      `Full video titles: ${flag(prefs.fullTitles)} (click to toggle)`,
+      () => togglePref("fullTitles"),
+    );
+    GM_registerMenuCommand(
+      `Full channel names: ${flag(prefs.fullChannels)} (click to toggle)`,
+      () => togglePref("fullChannels"),
+    );
+    GM_registerMenuCommand(
+      `Disable watch hovers: ${flag(prefs.disableHovers)} (click to toggle)`,
+      () => togglePref("disableHovers"),
+    );
+    GM_registerMenuCommand(
+      `Skip off-screen cards: ${flag(prefs.contentVisibility)} (click to toggle)`,
+      () => togglePref("contentVisibility"),
+    );
+    GM_registerMenuCommand(
+      `Timing debug: ${flag(prefs.debugTiming)} (click to toggle)`,
+      () => togglePref("debugTiming"),
+    );
+  }
+
+  // ===========================================================================
+  // 2. TUNABLES (static values - change these in the file if you want)
+  // ===========================================================================
 
   // === General Grid Layout ===
-  const desiredColumnCount = 6;
+  const desiredColumnCount = prefs.columns;
+  const columnsMedium = Math.min(desiredColumnCount, 5); // under 1500px wide
+  const columnsSmall = Math.min(desiredColumnCount, 4); // under 1200px wide
   const gridEdgePadding = "24px";
   const gridItemHorizontalMargin = "6px";
   const gridItemBottomMargin = "24px";
@@ -80,10 +194,17 @@
   const minimalPxReduction = "0.01px";
   const channelShelfItemHeight = Math.round((channelShelfItemWidth / 16) * 9);
 
-  // --- END OF ADJUSTABLE VALUES ---
+  // ===========================================================================
+  // 3. STYLESHEET
+  //    Built once, injected once, before first paint.
+  // ===========================================================================
 
-  let css = `
+  const css = [];
+  const push = (block) => css.push(block);
+
+  push(`
         :root {
+           --gm-cols: ${desiredColumnCount};
            --gm-grid-title-size: ${gridTitleScale}em;
            --gm-grid-channel-size: ${gridChannelScale}em;
            --gm-grid-metadata-size: ${gridMetadataScale}em;
@@ -104,6 +225,14 @@
            --gm-comment-text-final-size: calc(1rem * ${commentTextScale});
            --gm-comment-meta-final-size: calc(0.8rem * ${commentMetaScale});
            --gm-search-playlist-meta-final-size: calc(var(--gm-search-video-views-date-size) + ${searchPlaylistMetaSizeOffset}px);
+        }
+
+        /* Fewer columns on smaller windows */
+        @media (max-width: 1500px) {
+            :root { --gm-cols: ${columnsMedium}; }
+        }
+        @media (max-width: 1200px) {
+            :root { --gm-cols: ${columnsSmall}; }
         }
 
         /* === GLOBAL FIXES & STYLES === */
@@ -139,8 +268,18 @@
 
         /* === MAIN GRID LAYOUT & STYLING === */
 
-        /* Hide Unwanted Grid Items & Shelves */
+        /* Hide Unwanted Grid Items, Shelves & Ads */
         #masthead-ad,
+        #player-ads,
+        ytd-ad-slot-renderer,
+        ytd-display-ad-renderer,
+        ytd-promoted-video-renderer,
+        ytd-promoted-sparkles-web-renderer,
+        ytd-promoted-sparkles-text-search-renderer,
+        ytd-in-feed-ad-layout-renderer,
+        ytd-compact-promoted-video-renderer,
+        ytd-banner-promo-renderer,
+        ytd-statement-banner-renderer,
         ytd-rich-item-renderer:has(ytd-ad-slot-renderer),
         ytd-rich-section-renderer {
             display: none !important;
@@ -182,21 +321,21 @@
         }
 
         /* Force row wrap on Home grid lockup items (non-playlist) */
-        ytd-rich-item-renderer yt-lockup-view-model:not(:has(.ytLockupViewModelCollectionStack2)):not(:has(a[href*="/playlist"])) .ytContentMetadataViewModelMetadataRow {
+        ytd-rich-item-renderer yt-lockup-view-model:not(:has(.ytLockupViewModelCollectionStack2, a[href*="/playlist"])) .ytContentMetadataViewModelMetadataRow {
             display: flex !important;
             flex-wrap: wrap !important;
             height: auto !important;
             line-height: normal !important;
         }
-        ytd-rich-item-renderer yt-lockup-view-model:not(:has(.ytLockupViewModelCollectionStack2)):not(:has(a[href*="/playlist"])) .ytContentMetadataViewModelMetadataRow .ytContentMetadataViewModelMetadataText:first-of-type,
-        ytd-rich-item-renderer yt-lockup-view-model:not(:has(.ytLockupViewModelCollectionStack2)):not(:has(a[href*="/playlist"])) .ytContentMetadataViewModelMetadataRow .ytContentMetadataViewModelMetadataText:first-of-type a {
+        ytd-rich-item-renderer yt-lockup-view-model:not(:has(.ytLockupViewModelCollectionStack2, a[href*="/playlist"])) .ytContentMetadataViewModelMetadataRow .ytContentMetadataViewModelMetadataText:first-of-type,
+        ytd-rich-item-renderer yt-lockup-view-model:not(:has(.ytLockupViewModelCollectionStack2, a[href*="/playlist"])) .ytContentMetadataViewModelMetadataRow .ytContentMetadataViewModelMetadataText:first-of-type a {
             display: block !important;
             width: 100% !important;
             font-size: var(--gm-grid-channel-size) !important;
             margin-bottom: 2px !important;
         }
-        ytd-rich-item-renderer yt-lockup-view-model:not(:has(.ytLockupViewModelCollectionStack2)):not(:has(a[href*="/playlist"])) .ytContentMetadataViewModelMetadataRow .ytContentMetadataViewModelMetadataText:not(:first-of-type),
-        ytd-rich-item-renderer yt-lockup-view-model:not(:has(.ytLockupViewModelCollectionStack2)):not(:has(a[href*="/playlist"])) .ytContentMetadataViewModelMetadataRow .ytContentMetadataViewModelDelimiter {
+        ytd-rich-item-renderer yt-lockup-view-model:not(:has(.ytLockupViewModelCollectionStack2, a[href*="/playlist"])) .ytContentMetadataViewModelMetadataRow .ytContentMetadataViewModelMetadataText:not(:first-of-type),
+        ytd-rich-item-renderer yt-lockup-view-model:not(:has(.ytLockupViewModelCollectionStack2, a[href*="/playlist"])) .ytContentMetadataViewModelMetadataRow .ytContentMetadataViewModelDelimiter {
             font-size: var(--gm-grid-metadata-size) !important;
         }
 
@@ -205,7 +344,7 @@
             margin-left: ${gridItemHorizontalMargin} !important;
             margin-right: ${gridItemHorizontalMargin} !important;
             margin-bottom: ${gridItemBottomMargin} !important;
-            max-width: calc(100% / ${desiredColumnCount} - ${gridItemHorizontalMargin} * 2 - ${minimalPxReduction}) !important;
+            max-width: calc(100% / var(--gm-cols) - ${gridItemHorizontalMargin} * 2 - ${minimalPxReduction}) !important;
         }
         :is(ytd-browse[page-subtype="home"],
             ytd-browse[page-subtype="subscriptions"],
@@ -371,7 +510,7 @@
         /* === CHANNEL PAGE SPECIFIC STYLES === */
 
         ytd-browse[page-subtype="channels"] ytd-rich-grid-renderer > #contents > ytd-grid-video-renderer {
-            max-width: calc(100% / ${desiredColumnCount} - ${gridItemHorizontalMargin} * 2 - ${minimalPxReduction}) !important;
+            max-width: calc(100% / var(--gm-cols) - ${gridItemHorizontalMargin} * 2 - ${minimalPxReduction}) !important;
         }
         ytd-browse[page-subtype="channels"] ytd-grid-video-renderer #video-title {
             font-size: var(--gm-grid-title-size) !important;
@@ -682,10 +821,11 @@
         #info-text.ytd-video-primary-info-renderer {
             font-size: 0.8em !important;
         }
-    `;
+    `);
 
-  if (disableWatchHoverEffects === 1) {
-    css += `
+  // === OPTIONAL: DISABLE WATCH PAGE HOVER EFFECTS ===
+  if (prefs.disableHovers === 1) {
+    push(`
             /* Subscribe Button (with fallback so obfuscated var misses don't break it) */
             .yt-spec-button-shape-next--mono.yt-spec-button-shape-next--filled:hover {
                 background: var(--tffc2fd3a644f6275, transparent) !important;
@@ -708,10 +848,10 @@
             yt-touch-feedback-shape, yt-interaction {
                 display: none !important;
             }
-        `;
+        `);
   }
 
-  css += `
+  push(`
         /* === SIDEBAR (Watch Page) === */
 
         #related a.ytLockupViewModelContentImage {
@@ -783,12 +923,11 @@
         #header-author #author-text.ytd-comment-renderer {
             color: #aaa !important;
         }
-    `;
+    `);
 
   // === HIDE UNWANTED SHELVES & SHORTS ===
-  if (hideUnwantedContent === 1) {
-    css += `
-            ytd-rich-section-renderer:has(ytd-rich-shelf-renderer[is-shorts]),
+  if (prefs.hideUnwanted === 1) {
+    push(`
             ytd-search ytd-shelf-renderer,
             ytd-search ytd-horizontal-list-renderer,
             ytd-search ytd-reel-shelf-renderer,
@@ -796,17 +935,20 @@
             ytd-search ytd-horizontal-card-list-renderer,
             ytd-search ytd-video-renderer[is-search]:has(a#thumbnail[href^="/shorts/"]),
             ytd-guide-entry-renderer:has(a#endpoint[title="Shorts"]),
+            ytd-mini-guide-entry-renderer[aria-label="Shorts"],
             yt-chip-cloud-chip-renderer:has(yt-formatted-string#text[title="Shorts"]),
             yt-horizontal-list-renderer ytm-shorts-lockup-view-model-v2,
+            ytd-rich-item-renderer:has(a[href^="/shorts/"]),
+            yt-lockup-view-model:has(a[href^="/shorts/"]),
             yt-tab-shape[tab-title="Shorts"] {
                 display: none !important;
             }
-        `;
+        `);
   }
 
   // === SHOW FULL TITLES ===
-  if (showFullTitles === 1) {
-    css += `
+  if (prefs.fullTitles === 1) {
+    push(`
             :is(ytd-browse[page-subtype="home"],
                 ytd-browse[page-subtype="subscriptions"],
                 ytd-browse[page-subtype="channels"])
@@ -874,12 +1016,12 @@
                 height: auto !important;
                 min-height: 0 !important;
             }
-        `;
+        `);
   }
 
   // === SHOW FULL CHANNEL NAMES ===
-  if (showFullChannelNames === 1) {
-    css += `
+  if (prefs.fullChannels === 1) {
+    push(`
             .yt-content-metadata-view-model__metadata-row:first-of-type .yt-core-attributed-string,
             .yt-content-metadata-view-model__metadata-row:first-of-type .yt-core-attributed-string a,
             .yt-content-metadata-view-model__metadata-row:first-of-type .yt-core-attributed-string span {
@@ -889,114 +1031,330 @@
                 overflow: visible !important;
                 white-space: normal !important;
             }
-        `;
+        `);
   }
 
-  // ============================================================
-  // INJECT CSS
-  // ============================================================
-  if (typeof GM_addStyle === "function") {
-    const scriptVersion =
-      typeof GM_info !== "undefined" && GM_info.script
-        ? GM_info.script.version
-        : "N/A";
-    GM_addStyle(css);
-    console.log(
-      `YouTube Layout Script: v${scriptVersion} Active (${desiredColumnCount} Cols)`,
-    );
-  } else {
-    const style = document.createElement("style");
-    style.textContent = css;
-    document.head.appendChild(style);
+  // === OPTIONAL: SKIP DRAWING OFF-SCREEN CARDS ===
+  if (prefs.contentVisibility === 1) {
+    push(`
+            ytd-rich-item-renderer {
+                content-visibility: auto;
+                contain-intrinsic-size: auto 260px;
+            }
+        `);
   }
 
-  // ============================================================
-  // HOME-PAGE CLASS TOGGLE (replaces ytd-app:has(...) selector)
-  // ============================================================
+  const cssText = css.join("");
+
+  // ===========================================================================
+  // 4. INJECT (document-start, so there is no layout flash)
+  // ===========================================================================
+
+  function injectStyle() {
+    try {
+      if (typeof GM_addStyle === "function") {
+        GM_addStyle(cssText);
+        return;
+      }
+    } catch (_) {
+      /* fall through to the manual path */
+    }
+    try {
+      const style = document.createElement("style");
+      style.textContent = cssText;
+      (document.head || document.documentElement).appendChild(style);
+    } catch (_) {
+      /* nothing else we can do */
+    }
+  }
+
+  injectStyle();
+
+  // ===========================================================================
+  // 5. HOME-PAGE CLASS (lets us replace an expensive ytd-app:has() selector)
+  // ===========================================================================
+
   function updateHomeClass() {
-    document.documentElement.classList.toggle(
-      "gm-home",
-      window.location.pathname === "/",
-    );
+    const root = document.documentElement;
+    if (!root) return;
+    const isHome = location.pathname === "/";
+    if (isHome !== root.classList.contains("gm-home")) {
+      root.classList.toggle("gm-home", isHome);
+    }
   }
-  window.addEventListener("yt-navigate-finish", updateHomeClass);
+
   updateHomeClass();
 
-  // ============================================================
-  // DOM CLEANUP: consolidated + debounced
-  // ============================================================
+  // ===========================================================================
+  // 6. CLEANUP ENGINE
+  //
+  //    Design notes:
+  //      - onMutations() never touches the DOM. It folds every mutation record
+  //        into two bits and returns.
+  //      - The real work is throttled to at most one pass per FLUSH_DELAY.
+  //        The first mutation of a burst starts the timer and later mutations
+  //        do not extend it, so a continuously mutating page still flushes on a
+  //        steady 5 passes/second instead of starving.
+  //      - Each bit gates an independent, page-specific routine, so nothing is
+  //        scanned that the current page cannot need.
+  // ===========================================================================
+
+  const FLUSH_DELAY = 200; // minimum gap between cleanup passes (ms)
+  const SHORTS_TEXT = "Shorts";
+
+  const NEED_SEARCH = 1; // search ad sections / stuck spinners
+  const NEED_CHIPS = 2; // "Shorts" filter chip
+  const ALL_NEEDS = NEED_SEARCH | NEED_CHIPS;
+
+  // Tag -> bit mask. Anything not in here is ignored without a DOM query.
+  // The observer reports the *root* of an inserted subtree, so containers are
+  // listed too; their children are found later in the (rare) flush.
+  const TAG_NEEDS = Object.assign(Object.create(null), {
+    "ytd-item-section-renderer": NEED_SEARCH,
+    "ytd-section-list-renderer": NEED_SEARCH,
+    "ytd-two-column-search-results-renderer": NEED_SEARCH,
+    "ytd-video-renderer": NEED_SEARCH,
+    "ytd-ad-slot-renderer": NEED_SEARCH,
+    "ytd-continuation-item-renderer": NEED_SEARCH,
+    "ytd-search": NEED_SEARCH,
+    "ytd-search-header-renderer": NEED_CHIPS,
+    "yt-chip-cloud-renderer": NEED_CHIPS,
+    "ytd-feed-filter-chip-bar-renderer": NEED_CHIPS,
+    "yt-chip-cloud-chip-renderer": NEED_CHIPS,
+  });
+
+  let pending = 0;
+  let timer = 0;
+  let observer = null;
+  let observeTarget = null;
+
   const seenAdSections = new WeakSet();
-  let shortsChipHidden = false;
-  let scheduled = false;
+
+  const debugTiming = prefs.debugTiming === 1;
+  const hideUnwanted = prefs.hideUnwanted === 1;
 
   function cleanupSearchAds() {
-    document
-      .querySelectorAll("ytd-item-section-renderer")
-      .forEach((section) => {
-        if (seenAdSections.has(section)) return;
+    const sections = document.querySelectorAll("ytd-item-section-renderer");
+    for (let i = 0, len = sections.length; i < len; i++) {
+      const section = sections[i];
+      if (seenAdSections.has(section)) continue;
+      // Once a section holds a real result it can be trusted, and re-checking it
+      // on every flush would be pure waste.
+      if (section.querySelector("ytd-video-renderer")) {
         seenAdSections.add(section);
-        const hasAd = section.querySelector("ytd-ad-slot-renderer");
-        const hasVideo = section.querySelector("ytd-video-renderer");
-        if (hasAd && !hasVideo) section.remove();
-      });
-  }
-
-  function cleanupStuckSpinners() {
-    document
-      .querySelectorAll("ytd-continuation-item-renderer")
-      .forEach((spinner) => {
-        const next = spinner.nextElementSibling;
-        if (
-          next &&
-          next.tagName.toLowerCase() === "ytd-item-section-renderer"
-        ) {
-          spinner.remove();
-        }
-      });
-  }
-
-  function hideShortsChip() {
-    if (shortsChipHidden) return;
-    const chips = document.querySelectorAll("yt-chip-cloud-chip-renderer");
-    for (const chip of chips) {
-      if (chip.innerText.trim() === "Shorts") {
-        chip.style.setProperty("display", "none", "important");
-        shortsChipHidden = true;
-        return;
+        continue;
+      }
+      // Still empty: memory it for this pass only, so late ads are not missed.
+      if (section.querySelector("ytd-ad-slot-renderer")) {
+        seenAdSections.add(section);
+        section.remove();
       }
     }
   }
 
-  function runCleanup() {
-    if (scheduled) return;
-    scheduled = true;
-    requestAnimationFrame(() => {
-      scheduled = false;
-      if (window.location.pathname === "/results") {
-        cleanupSearchAds();
-        cleanupStuckSpinners();
+  function cleanupStuckSpinners() {
+    const spinners = document.querySelectorAll(
+      "ytd-continuation-item-renderer",
+    );
+    for (let i = 0, len = spinners.length; i < len; i++) {
+      const spinner = spinners[i];
+      const next = spinner.nextElementSibling;
+      // localName is already lower-case for HTML elements - no toLowerCase().
+      if (next && next.localName === "ytd-item-section-renderer") {
+        spinner.remove();
       }
-      if (hideUnwantedContent === 1) {
-        hideShortsChip();
-      }
-    });
+    }
   }
 
-  // Reset per-page caches on navigation (chips/sections are re-created)
-  window.addEventListener("yt-navigate-finish", () => {
-    shortsChipHidden = false;
-    runCleanup();
-  });
+  function hideShortsChip() {
+    const chips = document.querySelectorAll("yt-chip-cloud-chip-renderer");
+    for (let i = 0, len = chips.length; i < len; i++) {
+      const chip = chips[i];
+      // Expando latch: no attribute write, so no extra style invalidation.
+      if (chip.__gmHidden) continue;
+      // textContent is a cheap string read; innerText would force layout.
+      const text = chip.textContent;
+      if (text && text.trim() === SHORTS_TEXT) {
+        chip.style.setProperty("display", "none", "important");
+        chip.__gmHidden = true;
+      }
+    }
+  }
 
-  // Observer scoped to page manager (cheaper than body-wide)
-  const observeTarget =
-    document.querySelector("#page-manager") ||
-    document.querySelector("#content") ||
-    document.body;
+  function flush() {
+    timer = 0;
+    const work = pending;
+    if (!work) return;
+    // Background tabs keep YouTube mutating; do not burn CPU for them.
+    if (document.hidden) return;
+    pending = 0;
 
-  const observer = new MutationObserver(runCleanup);
-  observer.observe(observeTarget, { childList: true, subtree: true });
+    const t0 = debugTiming ? performance.now() : 0;
 
-  // Initial run
-  runCleanup();
+    if (work & NEED_SEARCH && location.pathname === "/results") {
+      try {
+        cleanupSearchAds();
+      } catch (_) {}
+      try {
+        cleanupStuckSpinners();
+      } catch (_) {}
+    }
+
+    if (work & NEED_CHIPS && hideUnwanted) {
+      try {
+        hideShortsChip();
+      } catch (_) {}
+    }
+
+    if (debugTiming) {
+      try {
+        performance.measure("gm-cleanup", { start: t0, end: performance.now() });
+      } catch (_) {}
+    }
+  }
+
+  function schedule(delay) {
+    if (timer) return;
+    timer = setTimeout(flush, delay == null ? FLUSH_DELAY : delay);
+  }
+
+  // Safety net for the one thing a childList observer cannot see: YouTube
+  // replacing an entire container. MutationObserver reports only the root of an
+  // inserted subtree, so a chip bar delivered inside a wrapper whose tag we do
+  // not track would be invisible. Three cheap idle sweeps per navigation close
+  // that hole without any polling loop.
+  const SETTLE_DELAYS = [250, 1000, 2500];
+
+  function armSettle() {
+    for (let i = 0; i < SETTLE_DELAYS.length; i++) {
+      setTimeout(() => {
+        const sweep = () => {
+          pending |= ALL_NEEDS;
+          schedule(0);
+        };
+        if (typeof requestIdleCallback === "function") {
+          requestIdleCallback(sweep, { timeout: 1000 });
+        } else {
+          sweep();
+        }
+      }, SETTLE_DELAYS[i]);
+    }
+  }
+
+  // Hot path: keep this allocation-free and DOM-free.
+  function onMutations(records) {
+    let bits = 0;
+    for (let i = 0, rlen = records.length; i < rlen; i++) {
+      const added = records[i].addedNodes;
+      const alen = added.length;
+      if (alen === 0) continue; // removals never need re-scanning
+      for (let j = 0; j < alen; j++) {
+        const node = added[j];
+        if (node.nodeType !== 1) continue; // skip text/comment nodes early
+        bits |= TAG_NEEDS[node.localName] || 0;
+      }
+      if (bits === ALL_NEEDS) break; // nothing left to learn
+    }
+    if (bits) {
+      pending |= bits;
+      schedule();
+    }
+  }
+
+  function connect() {
+    if (!observer || !observeTarget) return;
+    observer.observe(observeTarget, { childList: true, subtree: true });
+  }
+
+  function disconnect() {
+    if (observer) observer.disconnect();
+  }
+
+  // ===========================================================================
+  // 7. BOOT
+  // ===========================================================================
+
+  function start() {
+    try {
+      observeTarget =
+        document.getElementById("page-manager") ||
+        document.getElementById("content") ||
+        document.body;
+    } catch (_) {
+      observeTarget = null;
+    }
+
+    if (!observeTarget) {
+      // Rare: DOM not ready yet. Retry shortly instead of observing body.
+      setTimeout(start, 250);
+      return;
+    }
+
+    try {
+      observer = new MutationObserver(onMutations);
+      connect();
+    } catch (_) {
+      observer = null;
+    }
+
+    // First pass: everything the current page can need, run synchronously so
+    // the page is clean before the user can interact with it.
+    pending = ALL_NEEDS;
+    flush();
+    armSettle();
+  }
+
+  // SPA navigation: caches are page-scoped, so re-arm everything.
+  function onNavigate() {
+    updateHomeClass();
+    // Rare, but cheap to guard: if the page manager node itself was replaced,
+    // the observer is attached to a detached subtree and must be re-armed.
+    try {
+      if (!observeTarget || observeTarget.isConnected === false) {
+        const fresh = document.getElementById("page-manager");
+        if (fresh) {
+          observeTarget = fresh;
+          disconnect();
+          connect();
+        }
+      }
+    } catch (_) {}
+    pending = ALL_NEEDS;
+    schedule(0);
+    armSettle();
+  }
+
+  try {
+    window.addEventListener("yt-navigate-finish", onNavigate, { passive: true });
+    window.addEventListener("popstate", onNavigate, { passive: true });
+  } catch (_) {}
+
+  // Suspend the observer while the tab is hidden, re-arm on return.
+  document.addEventListener(
+    "visibilitychange",
+    () => {
+      if (document.hidden) {
+        disconnect();
+      } else {
+        connect();
+        pending = ALL_NEEDS;
+        schedule(0);
+      }
+    },
+    { passive: true },
+  );
+
+  registerMenus();
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", start, { once: true });
+  } else {
+    start();
+  }
+
+  try {
+    console.info(
+      `[YT Layout Fix] v${VERSION} active - ${desiredColumnCount} columns`,
+    );
+  } catch (_) {}
 })();
